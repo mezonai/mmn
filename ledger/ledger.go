@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/holiman/uint256"
+	mmnerrors "github.com/mezonai/mmn/errors"
 	"github.com/mezonai/mmn/logx"
 	"github.com/mezonai/mmn/monitoring"
 	"github.com/mezonai/mmn/security/validation"
@@ -154,6 +155,10 @@ func (l *Ledger) FinalizeBlock(b *block.Block, isListener bool) error {
 
 		switch tx.Type {
 		case transaction.TxTypeUserContent:
+			if tx.UserContentCarriesAmount() {
+				txMetas[txHash] = types.NewTxMeta(tx, b.Slot, hex.EncodeToString(b.Hash[:]), types.TxStatusFailed, mmnerrors.ErrMsgUserContentNonZeroAmount)
+				break
+			}
 			var content types.UserContent
 			if err = json.Unmarshal([]byte(tx.ExtraInfo), &content); err != nil {
 				txMetas[txHash] = types.NewTxMeta(tx, b.Slot, hex.EncodeToString(b.Hash[:]), types.TxStatusFailed, "User content data is invalid")
