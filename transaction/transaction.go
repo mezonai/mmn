@@ -32,6 +32,12 @@ const (
 	TxTypeUserContent   = 2
 )
 
+// UserContentCarriesAmount reports whether a user-content transaction declares a
+// non-zero amount. User content never moves funds, so such a transaction is invalid.
+func (tx *Transaction) UserContentCarriesAmount() bool {
+	return tx.Type == TxTypeUserContent && tx.Amount != nil && !tx.Amount.IsZero()
+}
+
 type Transaction struct {
 	Type      int32        `json:"type"`
 	Sender    string       `json:"sender"`

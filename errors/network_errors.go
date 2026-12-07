@@ -74,6 +74,7 @@ const (
 	ErrMsgUserContentParentNotFound        = "Parent user content not found"
 	ErrMsgUserContentRootNotFound          = "Root user content not found"
 	ErrMsgUserContentVersionConflict       = "Parent user content is not the latest version"
+	ErrMsgUserContentNonZeroAmount         = "User content transaction must not carry an amount"
 )
 
 // NewError creates a new NetworkError and returns it as error interface

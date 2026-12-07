@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,8 @@ import (
 	"github.com/mezonai/mmn/common"
 	"github.com/mezonai/mmn/config"
 	"github.com/mezonai/mmn/consensus"
+	"github.com/mezonai/mmn/errors"
+	"github.com/mezonai/mmn/monitoring"
 	"github.com/mezonai/mmn/transaction"
 	"github.com/mezonai/mmn/types"
 )
@@ -456,5 +459,38 @@ func TestConcurrentAddTxDifferentSenders(t *testing.T) {
 
 	if mp.Size() != 20 {
 		t.Fatalf("expected 20 tx in mempool after concurrent adds, got %d", mp.Size())
+	}
+}
+
+func TestCheapValidate_RejectsUserContentWithAmount(t *testing.T) {
+	monitoring.InitMetrics()
+	mp := &Mempool{txs: map[string]*transaction.Transaction{}, max: 10}
+	tx := createTestTx("", 1, 5)
+	tx.Type = transaction.TxTypeUserContent
+	tx.ExtraInfo = `{"type":"post","title":"t","description":"d"}`
+
+	err := mp.cheapValidateTransaction(tx)
+	if err == nil || !strings.Contains(err.Error(), errors.ErrMsgUserContentNonZeroAmount) {
+		t.Fatalf("expected non-zero amount rejection, got %v", err)
+	}
+}
+
+func TestUserContentCarriesAmount(t *testing.T) {
+	cases := []struct {
+		txType int32
+		amount *uint256.Int
+		want   bool
+	}{
+		{transaction.TxTypeUserContent, uint256.NewInt(1), true},
+		{transaction.TxTypeUserContent, uint256.NewInt(0), false},
+		{transaction.TxTypeUserContent, nil, false},
+		{transaction.TxTypeTransferByKey, uint256.NewInt(1), false},
+		{transaction.TxTypeTransferByZk, uint256.NewInt(1), false},
+	}
+	for _, c := range cases {
+		tx := &transaction.Transaction{Type: c.txType, Amount: c.amount}
+		if got := tx.UserContentCarriesAmount(); got != c.want {
+			t.Errorf("type=%d amount=%v: got %v, want %v", c.txType, c.amount, got, c.want)
+		}
 	}
 }

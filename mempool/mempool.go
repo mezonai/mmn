@@ -273,6 +273,10 @@ func (mp *Mempool) cheapValidateTransaction(tx *transaction.Transaction) error {
 		monitoring.RecordRejectedTx(monitoring.TxRejectedUnknown)
 		return errors.NewError(errors.ErrCodeInvalidAmount, errors.ErrMsgInvalidAmount)
 	}
+	if tx.UserContentCarriesAmount() {
+		monitoring.RecordRejectedTx(monitoring.TxInvalidUserContent)
+		return errors.NewError(errors.ErrCodeInvalidAmount, errors.ErrMsgUserContentNonZeroAmount)
+	}
 
 	// Validate memo length (max 64 characters)
 	if len(tx.TextData) > MaxMemoCharacters {
