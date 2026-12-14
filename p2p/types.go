@@ -72,6 +72,7 @@ type Libp2pNetwork struct {
 	ready              atomic.Bool
 
 	// New field for join behavior control
+	worldSlotMu         sync.RWMutex
 	worldLatestSlot     uint64
 	worldLatestSlotHash [32]byte
 	worldLatestPohSlot  uint64
@@ -113,6 +114,14 @@ type SyncRequest struct {
 
 type SyncResponse struct {
 	Blocks []*block.Block `json:"blocks"`
+}
+
+// SyncStreamFooter is written at the end of a sync stream only after all batches
+// have been sent without error, telling the receiver the exact slot and PoH tip
+// hash verified by the sender.
+type SyncStreamFooter struct {
+	SyncedToSlot uint64   `json:"synced_to_slot"`
+	SyncedToHash [32]byte `json:"synced_to_hash"`
 }
 
 type LatestSlotRequest struct {

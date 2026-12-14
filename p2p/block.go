@@ -1,7 +1,9 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -114,7 +116,7 @@ func (ln *Libp2pNetwork) handleBlockSyncRequestStream(s network.Stream) {
 	remotePeer := s.Conn().RemotePeer()
 
 	var syncRequest SyncRequest
-	decoder := jsonx.NewDecoder(s)
+	decoder := json.NewDecoder(s)
 	if err := decoder.Decode(&syncRequest); err != nil {
 		logx.Error("NETWORK:SYNC BLOCK", "Failed to decode sync request from stream:", err)
 		s.Close()
@@ -137,48 +139,7 @@ func (ln *Libp2pNetwork) handleBlockSyncRequestStream(s network.Stream) {
 		return
 	}
 
-	batchCount := 0
-	totalBlocks := 0
-	processedBlocks := 0
-	reachedEOF := false
-
-	for {
-		var blocks []*block.BroadcastedBlock
-		if err := decoder.Decode(&blocks); err != nil {
-			if errors.Is(err, io.EOF) {
-				reachedEOF = true
-				break
-			}
-			logx.Error("NETWORK:SYNC BLOCK", "Failed to decode blocks array: ", err.Error())
-			break
-		}
-
-		if len(blocks) == 0 {
-			continue
-		}
-
-		logx.Info("NETWORK:SYNC BLOCK", "Received batch of", len(blocks), "blocks, from slot", blocks[0].Slot, "to slot", blocks[len(blocks)-1].Slot)
-
-		for _, blk := range blocks {
-			if blk == nil {
-				continue
-			}
-
-			totalBlocks++
-
-			if ln.onSyncResponseReceived != nil {
-				if err := ln.onSyncResponseReceived(blk); err != nil {
-					logx.Error("NETWORK:SYNC BLOCK", "Failed to process sync response: ", err.Error())
-				}
-			}
-
-			processedBlocks++
-			batchCount++
-		}
-
-		// clean blocks array reference
-		blocks = nil
-	}
+	batchCount, totalBlocks, processedBlocks, reachedEOF, footer := ln.readSyncStreamFrames(decoder)
 
 	// Close all peer streams and remove tracker
 	ln.syncTrackerMu.Lock()
@@ -188,28 +149,104 @@ func (ln *Libp2pNetwork) handleBlockSyncRequestStream(s network.Stream) {
 	}
 	ln.syncTrackerMu.Unlock()
 
-	// If the sync stream completed cleanly and trailing slots were empty (unpersisted),
-	// fast-forward latestFinalized to worldLatestSlot and start core services.
-	if reachedEOF && !ln.IsNodeReady() && ln.worldLatestSlot > 0 {
-		if ln.worldLatestSlot > ln.blockStore.GetLatestFinalizedSlot() {
-			if err := ln.blockStore.AdvanceLatestFinalized(ln.worldLatestSlot, ln.worldLatestSlotHash); err != nil {
-				logx.Error("NETWORK:SYNC BLOCK", "Failed to advance latest finalized after sync EOF:", err)
-			}
-		}
-		finalSlot := ln.blockStore.GetLatestFinalizedSlot()
-		seedHash := ln.worldLatestSlotHash
-		if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(finalSlot); ok {
-			seedHash = boundary.Hash
-		}
-		ln.enableFullModeOnce.Do(func() {
-			if ln.OnForceResetPOH != nil {
-				ln.OnForceResetPOH(seedHash, finalSlot)
-			}
-			ln.startCoreServices(ln.ctx)
-		})
-	}
+	ln.handleSyncStreamEOF(reachedEOF, footer)
 
 	logx.Info("NETWORK:SYNC BLOCK", "Completed stream for request:", syncRequest.RequestID, "total batches:", batchCount, "total blocks:", totalBlocks, "processed:", processedBlocks)
+}
+
+func (ln *Libp2pNetwork) readSyncStreamFrames(decoder interface{ Decode(interface{}) error }) (batchCount, totalBlocks, processedBlocks int, reachedEOF bool, footer *SyncStreamFooter) {
+	for {
+		var raw json.RawMessage
+		if err := decoder.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				reachedEOF = true
+				break
+			}
+			logx.Error("NETWORK:SYNC BLOCK", "Failed to decode sync stream frame: ", err.Error())
+			break
+		}
+
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			continue
+		}
+
+		switch trimmed[0] {
+		case '[':
+			var blocks []*block.BroadcastedBlock
+			if err := jsonx.Unmarshal(trimmed, &blocks); err != nil {
+				logx.Error("NETWORK:SYNC BLOCK", "Failed to unmarshal blocks array: ", err.Error())
+				return batchCount, totalBlocks, processedBlocks, false, footer
+			}
+			if len(blocks) == 0 {
+				continue
+			}
+
+			logx.Info("NETWORK:SYNC BLOCK", "Received batch of", len(blocks), "blocks, from slot", blocks[0].Slot, "to slot", blocks[len(blocks)-1].Slot)
+
+			for _, blk := range blocks {
+				if blk == nil {
+					continue
+				}
+
+				totalBlocks++
+
+				if ln.onSyncResponseReceived != nil {
+					if err := ln.onSyncResponseReceived(blk); err != nil {
+						logx.Error("NETWORK:SYNC BLOCK", "Failed to process sync response: ", err.Error())
+					}
+				}
+
+				processedBlocks++
+				batchCount++
+			}
+		case '{':
+			var f SyncStreamFooter
+			if err := jsonx.Unmarshal(trimmed, &f); err != nil {
+				logx.Error("NETWORK:SYNC BLOCK", "Failed to unmarshal sync stream footer: ", err.Error())
+				return batchCount, totalBlocks, processedBlocks, false, footer
+			}
+			footer = &f
+		default:
+			logx.Warn("NETWORK:SYNC BLOCK", "Ignoring unexpected sync stream frame")
+		}
+	}
+
+	return batchCount, totalBlocks, processedBlocks, reachedEOF, footer
+}
+
+// handleSyncStreamEOF fast-forwards latestFinalized only to the explicit slot/hash
+// confirmed by the sender's SyncStreamFooter after a clean EOF, and only enables
+// full mode once local latestFinalized is within ReadyGapThreshold of worldLatestSlot.
+func (ln *Libp2pNetwork) handleSyncStreamEOF(reachedEOF bool, footer *SyncStreamFooter) {
+	if !reachedEOF || ln.IsNodeReady() || footer == nil || footer.SyncedToSlot == 0 || footer.SyncedToHash == ([32]byte{}) {
+		return
+	}
+
+	if footer.SyncedToSlot > ln.blockStore.GetLatestFinalizedSlot() {
+		if err := ln.blockStore.AdvanceLatestFinalized(footer.SyncedToSlot, footer.SyncedToHash); err != nil {
+			logx.Error("NETWORK:SYNC BLOCK", "Failed to advance latest finalized after sync EOF:", err)
+			return
+		}
+	}
+
+	finalSlot := ln.blockStore.GetLatestFinalizedSlot()
+	worldLatestSlot := ln.getWorldLatestSlot()
+	if worldLatestSlot > finalSlot && worldLatestSlot-finalSlot > ReadyGapThreshold {
+		logx.Info("NETWORK:SYNC BLOCK", fmt.Sprintf("Sync peer reached slot %d, still behind worldLatestSlot %d (gap %d > %d); deferring full mode", finalSlot, worldLatestSlot, worldLatestSlot-finalSlot, ReadyGapThreshold))
+		return
+	}
+
+	seedHash := footer.SyncedToHash
+	if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(finalSlot); ok {
+		seedHash = boundary.Hash
+	}
+	ln.enableFullModeOnce.Do(func() {
+		if ln.OnForceResetPOH != nil {
+			ln.OnForceResetPOH(seedHash, finalSlot)
+		}
+		ln.startCoreServices(ln.ctx)
+	})
 }
 
 func (ln *Libp2pNetwork) convertBlockToBroadcastedBlock(blk *block.Block) *block.BroadcastedBlock {
@@ -326,6 +363,8 @@ func (ln *Libp2pNetwork) sendBlocksOverStream(req SyncRequest, targetPeer peer.I
 	var batch []*block.BroadcastedBlock
 	totalBlocksSent := 0
 	currentFromSlot := req.FromSlot
+	var syncedSlot uint64
+	var syncedHash [32]byte
 
 	// Stream persisted (non-empty) blocks in ascending slot order without probing every empty slot.
 	for {
@@ -339,6 +378,11 @@ func (ln *Libp2pNetwork) sendBlocksOverStream(req SyncRequest, targetPeer peer.I
 		localLatestSlot = ln.blockStore.GetLatestFinalizedSlot()
 		if currentFromSlot > localLatestSlot {
 			break
+		}
+
+		var roundHash [32]byte
+		if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(localLatestSlot); ok {
+			roundHash = boundary.Hash
 		}
 
 		var sendErr error
@@ -382,10 +426,27 @@ func (ln *Libp2pNetwork) sendBlocksOverStream(req SyncRequest, targetPeer peer.I
 			batch = batch[:0]
 		}
 
+		syncedSlot = localLatestSlot
+		syncedHash = roundHash
 		currentFromSlot = localLatestSlot + 1
 	}
 
-	logx.Info("NETWORK:SYNC BLOCK", "Completed sync for peer:", targetPeer.String(), "total blocks sent:", totalBlocksSent)
+	// Only write the SyncStreamFooter after all iterations completed without error.
+	if syncedSlot > 0 && syncedHash != ([32]byte{}) {
+		if err := stream.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			logx.Warn("NETWORK:SYNC BLOCK", "Failed to set write deadline for sync footer:", err)
+		}
+		footer := SyncStreamFooter{
+			SyncedToSlot: syncedSlot,
+			SyncedToHash: syncedHash,
+		}
+		if err := encoder.Encode(footer); err != nil {
+			logx.Error("NETWORK:SYNC BLOCK", "Failed to write sync stream footer:", err)
+			return
+		}
+	}
+
+	logx.Info("NETWORK:SYNC BLOCK", "Completed sync for peer:", targetPeer.String(), "total blocks sent:", totalBlocksSent, "syncedToSlot:", syncedSlot)
 }
 
 func (ln *Libp2pNetwork) HandleLatestSlotTopic(ctx context.Context, sub *pubsub.Subscription) {

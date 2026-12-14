@@ -263,78 +263,125 @@ func TestAdvanceLatestFinalized(t *testing.T) {
 	}
 }
 
-func TestPruneEmptyBlocks_DryRunAndApply_PreservesGenesisTxBlocksAndTipHash(t *testing.T) {
-	provider, _, _, _, _ := newTestStores(t)
+func TestAdvanceLatestFinalized_RejectsZeroHash(t *testing.T) {
+	_, bs, _, _, _ := newTestStores(t)
 
-	// Seed a legacy DB where empty blocks at slots 1 and 3 WERE persisted (and latest_finalized_hash was NOT saved).
-	genesis := utils.BroadcastedBlockToBlock(makeTickBlock(0, [32]byte{}))
-	empty1 := utils.BroadcastedBlockToBlock(makeTickBlock(1, genesis.LastEntryHash()))
-	txBlk2Raw, _ := makeTxBlock(2, empty1.LastEntryHash())
-	txBlk2 := utils.BroadcastedBlockToBlock(txBlk2Raw)
-	empty3 := utils.BroadcastedBlockToBlock(makeTickBlock(3, txBlk2.LastEntryHash()))
+	initialHash := sha256.Sum256([]byte("poh-tip-10"))
+	if err := bs.AdvanceLatestFinalized(10, initialHash); err != nil {
+		t.Fatalf("AdvanceLatestFinalized(10) failed: %v", err)
+	}
 
-	for _, b := range []*block.Block{genesis, empty1, txBlk2, empty3} {
-		b.Status = block.BlockFinalized
-		val, err := jsonx.Marshal(b)
-		if err != nil {
-			t.Fatalf("marshal block %d: %v", b.Slot, err)
-		}
-		if err := provider.Put(slotToBlockKey(b.Slot), val); err != nil {
-			t.Fatalf("put block %d: %v", b.Slot, err)
-		}
-		if err := provider.Put(slotToFinalizedKey(b.Slot), []byte{1}); err != nil {
-			t.Fatalf("put finalized %d: %v", b.Slot, err)
-		}
+	if err := bs.AdvanceLatestFinalized(50, [32]byte{}); err == nil {
+		t.Fatalf("expected error when advancing latest finalized to slot > 0 with zero PoH hash")
+	}
+	if bs.GetLatestFinalizedSlot() != 10 {
+		t.Fatalf("expected latestFinalized to remain 10, got %d", bs.GetLatestFinalizedSlot())
+	}
+	boundary, ok := bs.LastEntryInfoAtSlot(10)
+	if !ok || boundary.Hash != initialHash {
+		t.Fatalf("expected latest_finalized_hash to remain %x, got ok=%v hash=%x", initialHash, ok, boundary.Hash)
+	}
+}
+
+func TestLoadLatestFinalized_FallbackFromLegacyDB(t *testing.T) {
+	dir := t.TempDir()
+	initTestStoreMetrics()
+
+	provider, err := db.NewLevelDBProvider(dir)
+	if err != nil {
+		t.Fatalf("NewLevelDBProvider failed: %v", err)
+	}
+
+	// Seed a legacy DB with persisted block at slot 5 and latest_finalized=5,
+	// but WITHOUT latest_finalized_hash metadata.
+	b5 := utils.BroadcastedBlockToBlock(makeTickBlock(5, sha256.Sum256([]byte("prev4"))))
+	b5.Status = block.BlockFinalized
+	val, err := jsonx.Marshal(b5)
+	if err != nil {
+		t.Fatalf("marshal block 5: %v", err)
+	}
+	if err := provider.Put(slotToBlockKey(5), val); err != nil {
+		t.Fatalf("put block 5: %v", err)
 	}
 	latestBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(latestBytes, 3)
+	binary.BigEndian.PutUint64(latestBytes, 5)
 	if err := provider.Put([]byte(PrefixBlockMeta+BlockMetaKeyLatestFinalized), latestBytes); err != nil {
 		t.Fatalf("put latest_finalized: %v", err)
 	}
+	_ = provider.Close()
 
-	// 1. Dry-run should report 2 prunable blocks without modifying DB.
-	dryStats, err := PruneEmptyBlocks(provider, PruneOptions{DryRun: true, BatchSize: 2})
+	provider2, err := db.NewLevelDBProvider(dir)
 	if err != nil {
-		t.Fatalf("PruneEmptyBlocks(dry-run) failed: %v", err)
+		t.Fatalf("reopen LevelDBProvider failed: %v", err)
 	}
-	if dryStats.Scanned != 4 || dryStats.Pruned != 2 || dryStats.Kept != 2 || !dryStats.SavedLatestHash {
-		t.Fatalf("unexpected dry-run stats: %+v", dryStats)
-	}
-	if exists, _ := provider.Has(slotToBlockKey(1)); !exists {
-		t.Fatalf("dry-run must not delete slot 1")
-	}
+	defer func() { _ = provider2.Close() }()
 
-	// 2. Real prune should delete slots 1 and 3, keep slots 0 and 2, and persist latest_finalized_hash for slot 3.
-	stats, err := PruneEmptyBlocks(provider, PruneOptions{DryRun: false, BatchSize: 1})
+	accStore, _ := NewGenericAccountStore(provider2)
+	txStore, _ := NewGenericTxStore(provider2)
+	txMetaStore, _ := NewGenericTxMetaStore(provider2)
+	bs, err := NewGenericBlockStore(provider2, txStore, txMetaStore, accStore, nil)
 	if err != nil {
-		t.Fatalf("PruneEmptyBlocks failed: %v", err)
-	}
-	if stats.Scanned != 4 || stats.Pruned != 2 || stats.Kept != 2 || !stats.SavedLatestHash {
-		t.Fatalf("unexpected prune stats: %+v", stats)
+		t.Fatalf("NewGenericBlockStore failed: %v", err)
 	}
 
-	if exists, _ := provider.Has(slotToBlockKey(0)); !exists {
-		t.Fatalf("expected genesis slot 0 to be kept")
+	if bs.GetLatestFinalizedSlot() != 5 {
+		t.Fatalf("expected latestFinalized=5, got %d", bs.GetLatestFinalizedSlot())
 	}
-	if exists, _ := provider.Has(slotToBlockKey(2)); !exists {
-		t.Fatalf("expected non-empty slot 2 to be kept")
+	boundary, ok := bs.LastEntryInfoAtSlot(5)
+	if !ok {
+		t.Fatalf("expected LastEntryInfoAtSlot(5) to succeed from legacy block fallback")
 	}
-	for _, prunedSlot := range []uint64{1, 3} {
-		if exists, _ := provider.Has(slotToBlockKey(prunedSlot)); exists {
-			t.Fatalf("expected empty slot %d block key to be deleted", prunedSlot)
-		}
-		if exists, _ := provider.Has(slotToFinalizedKey(prunedSlot)); exists {
-			t.Fatalf("expected empty slot %d finalized key to be deleted", prunedSlot)
-		}
+	if boundary.Hash != b5.LastEntryHash() {
+		t.Fatalf("fallback PoH hash mismatch: got %x, want %x", boundary.Hash, b5.LastEntryHash())
+	}
+}
+
+func TestLoadLatestFinalized_ClampsStaleLatestStore(t *testing.T) {
+	dir := t.TempDir()
+	initTestStoreMetrics()
+
+	provider, err := db.NewLevelDBProvider(dir)
+	if err != nil {
+		t.Fatalf("NewLevelDBProvider failed: %v", err)
 	}
 
-	savedHash, err := provider.Get([]byte(PrefixBlockMeta + BlockMetaKeyLatestFinalizedHash))
-	if err != nil || len(savedHash) != 32 {
-		t.Fatalf("expected latest_finalized_hash to be saved, got len=%d err=%v", len(savedHash), err)
+	// Persist latest_finalized=2 + latest_finalized_hash, and stale latest_store=3
+	// where blk:3 does NOT exist in DB.
+	tipHash := sha256.Sum256([]byte("tip-slot-2"))
+	finalBytes := make([]byte, 8)
+	binary.BigEndian.PutUint64(finalBytes, 2)
+	if err := provider.Put([]byte(PrefixBlockMeta+BlockMetaKeyLatestFinalized), finalBytes); err != nil {
+		t.Fatalf("put latest_finalized: %v", err)
 	}
-	var gotHash [32]byte
-	copy(gotHash[:], savedHash)
-	if gotHash != empty3.LastEntryHash() {
-		t.Fatalf("saved latest_finalized_hash mismatch: got %x want %x", gotHash, empty3.LastEntryHash())
+	if err := provider.Put([]byte(PrefixBlockMeta+BlockMetaKeyLatestFinalizedHash), tipHash[:]); err != nil {
+		t.Fatalf("put latest_finalized_hash: %v", err)
+	}
+	storeBytes := make([]byte, 8)
+	binary.BigEndian.PutUint64(storeBytes, 3)
+	if err := provider.Put([]byte(PrefixBlockMeta+BlockMetaKeyLatestStore), storeBytes); err != nil {
+		t.Fatalf("put latest_store: %v", err)
+	}
+	_ = provider.Close()
+
+	provider2, err := db.NewLevelDBProvider(dir)
+	if err != nil {
+		t.Fatalf("reopen LevelDBProvider failed: %v", err)
+	}
+	defer func() { _ = provider2.Close() }()
+
+	accStore, _ := NewGenericAccountStore(provider2)
+	txStore, _ := NewGenericTxStore(provider2)
+	txMetaStore, _ := NewGenericTxMetaStore(provider2)
+	bs, err := NewGenericBlockStore(provider2, txStore, txMetaStore, accStore, nil)
+	if err != nil {
+		t.Fatalf("NewGenericBlockStore failed: %v", err)
+	}
+
+	if bs.GetLatestStoreSlot() != 2 {
+		t.Fatalf("expected stale latestStore=3 to be clamped to latestFinalized=2, got %d", bs.GetLatestStoreSlot())
+	}
+	boundary, ok := bs.LastEntryInfoAtSlot(bs.GetLatestStoreSlot())
+	if !ok || boundary.Hash != tipHash {
+		t.Fatalf("expected LastEntryInfoAtSlot(2) to return tipHash %x, got ok=%v hash=%x", tipHash, ok, boundary.Hash)
 	}
 }

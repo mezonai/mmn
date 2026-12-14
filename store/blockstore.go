@@ -55,6 +55,9 @@ type GenericBlockStore struct {
 	latestFinalized atomic.Uint64
 	latestStore     atomic.Uint64
 
+	// Serializes DB + in-memory updates to latest_finalized / latest_finalized_hash metadata.
+	latestMetaMu sync.Mutex
+
 	latestHashMu        sync.RWMutex
 	latestFinalizedHash [32]byte
 	hasLatestHash       bool
@@ -154,7 +157,7 @@ func (s *GenericBlockStore) loadLatestFinalized() error {
 	}
 
 	latestStore := binary.BigEndian.Uint64(value)
-	if latestStore < latestFinalized {
+	if latestStore < latestFinalized || (latestStore > latestFinalized && s.blockFromDB(latestStore) == nil) {
 		latestStore = latestFinalized
 	}
 	s.latestStore.Store(latestStore)
@@ -163,6 +166,14 @@ func (s *GenericBlockStore) loadLatestFinalized() error {
 
 func (s *GenericBlockStore) setLatestFinalizedHash(hash [32]byte) {
 	s.latestHashMu.Lock()
+	s.latestFinalizedHash = hash
+	s.hasLatestHash = true
+	s.latestHashMu.Unlock()
+}
+
+func (s *GenericBlockStore) setLatestFinalizedMeta(slot uint64, hash [32]byte) {
+	s.latestHashMu.Lock()
+	s.latestFinalized.Store(slot)
 	s.latestFinalizedHash = hash
 	s.hasLatestHash = true
 	s.latestHashMu.Unlock()
@@ -423,17 +434,16 @@ func (s *GenericBlockStore) LastEntryInfoAtSlot(slot uint64) (SlotBoundary, bool
 		}, true
 	}
 
-	if slot == s.latestFinalized.Load() {
-		s.latestHashMu.RLock()
-		hasHash := s.hasLatestHash
-		hash := s.latestFinalizedHash
-		s.latestHashMu.RUnlock()
-		if hasHash {
-			return SlotBoundary{
-				Slot: slot,
-				Hash: hash,
-			}, true
-		}
+	s.latestHashMu.RLock()
+	latestSlot := s.latestFinalized.Load()
+	hasHash := s.hasLatestHash
+	hash := s.latestFinalizedHash
+	s.latestHashMu.RUnlock()
+	if slot == latestSlot && hasHash {
+		return SlotBoundary{
+			Slot: slot,
+			Hash: hash,
+		}, true
 	}
 
 	return SlotBoundary{}, false
@@ -604,17 +614,10 @@ func (s *GenericBlockStore) FinalizeBlock(blk *block.Block, txMetas map[string]*
 		len(txMetas) == 0 && len(addrAccount) == 0 && len(latestVersionContentHashMap) == 0
 
 	if isEmptyNonGenesis {
-		blkCopy := *blk
-		blkCopy.Status = block.BlockFinalized
-		s.emptyMu.Lock()
-		s.emptyBlocks[slot] = &blkCopy
-		s.emptyFinalized[slot] = struct{}{}
-		s.emptyMu.Unlock()
-
+		s.latestMetaMu.Lock()
 		currentLatest := s.latestFinalized.Load()
 		if slot > currentLatest {
 			batch := s.provider.Batch()
-			defer batch.Close()
 
 			metaKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalized)
 			metaValue := make([]byte, 8)
@@ -624,13 +627,23 @@ func (s *GenericBlockStore) FinalizeBlock(blk *block.Block, txMetas map[string]*
 			hashKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalizedHash)
 			batch.Put(hashKey, lastEntryHash[:])
 
-			if err := batch.Write(); err != nil {
+			err := batch.Write()
+			batch.Close()
+			if err != nil {
+				s.latestMetaMu.Unlock()
 				return fmt.Errorf("failed to write finalized metadata for empty slot %d: %w", slot, err)
 			}
-			s.latestFinalized.Store(slot)
-			s.setLatestFinalizedHash(lastEntryHash)
+			s.setLatestFinalizedMeta(slot, lastEntryHash)
 			monitoring.SetBlockHeight(slot)
 		}
+		s.latestMetaMu.Unlock()
+
+		blkCopy := *blk
+		blkCopy.Status = block.BlockFinalized
+		s.emptyMu.Lock()
+		s.emptyBlocks[slot] = &blkCopy
+		s.emptyFinalized[slot] = struct{}{}
+		s.emptyMu.Unlock()
 		return nil
 	}
 
@@ -678,6 +691,9 @@ func (s *GenericBlockStore) FinalizeBlock(blk *block.Block, txMetas map[string]*
 	finalizedValue := []byte{1} // Simple marker value
 	batch.Put(finalizedKey, finalizedValue)
 
+	s.latestMetaMu.Lock()
+	defer s.latestMetaMu.Unlock()
+
 	currentLatest := s.latestFinalized.Load()
 	updateLatest := slot > currentLatest || (slot == 0 && currentLatest == 0)
 	if updateLatest {
@@ -695,8 +711,7 @@ func (s *GenericBlockStore) FinalizeBlock(blk *block.Block, txMetas map[string]*
 		return fmt.Errorf("failed to write batch: %w", err)
 	}
 	if updateLatest {
-		s.latestFinalized.Store(slot)
-		s.setLatestFinalizedHash(lastEntryHash)
+		s.setLatestFinalizedMeta(slot, lastEntryHash)
 		// Update block height metric
 		monitoring.SetBlockHeight(slot)
 	}
@@ -707,6 +722,13 @@ func (s *GenericBlockStore) FinalizeBlock(blk *block.Block, txMetas map[string]*
 // AdvanceLatestFinalized fast-forwards the persisted latest finalized slot and PoH seed hash
 // (used when P2P sync finishes and trailing slots are unpersisted empty blocks).
 func (s *GenericBlockStore) AdvanceLatestFinalized(slot uint64, lastEntryHash [32]byte) error {
+	if slot > 0 && lastEntryHash == ([32]byte{}) {
+		return fmt.Errorf("cannot advance latest finalized to slot %d with zero PoH hash", slot)
+	}
+
+	s.latestMetaMu.Lock()
+	defer s.latestMetaMu.Unlock()
+
 	if slot <= s.latestFinalized.Load() {
 		return nil
 	}
@@ -731,8 +753,7 @@ func (s *GenericBlockStore) AdvanceLatestFinalized(slot uint64, lastEntryHash [3
 		return fmt.Errorf("failed to advance latest finalized to slot %d: %w", slot, err)
 	}
 
-	s.latestFinalized.Store(slot)
-	s.setLatestFinalizedHash(lastEntryHash)
+	s.setLatestFinalizedMeta(slot, lastEntryHash)
 	if slot > s.latestStore.Load() {
 		s.latestStore.Store(slot)
 	}

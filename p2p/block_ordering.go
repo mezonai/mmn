@@ -48,38 +48,37 @@ func (ln *Libp2pNetwork) processConsecutiveBlocks(bs store.BlockStore, ld *ledge
 		return slots[i] < slots[j]
 	})
 
-	var processedBlocks []*block.BroadcastedBlock
+	worldLatestSlot := ln.getWorldLatestSlot()
+	var lastProcessed *block.BroadcastedBlock
+	processedCount := 0
+
 	for _, slot := range slots {
 		if slot < ln.nextExpectedSlot {
 			delete(ln.blockOrderingQueue, slot)
 			continue
 		}
-		if ln.worldLatestSlot > 0 && slot > ln.worldLatestSlot {
+		if worldLatestSlot > 0 && slot > worldLatestSlot {
 			break
 		}
 
 		blk := ln.blockOrderingQueue[slot]
 		delete(ln.blockOrderingQueue, slot)
-		processedBlocks = append(processedBlocks, blk)
-		ln.nextExpectedSlot = slot + 1
-	}
 
-	// Process all collected blocks in ascending slot order
-	for _, blk := range processedBlocks {
 		if err := ln.processBlock(blk, bs, ld); err != nil {
-			logx.Warn("BLOCK:ORDERING", "Failed to process block at slot", err.Error())
+			logx.Warn("BLOCK:ORDERING", fmt.Sprintf("Failed to process block at slot %d: %v", blk.Slot, err))
 			continue
 		}
+
+		ln.nextExpectedSlot = blk.Slot + 1
+		lastProcessed = blk
+		processedCount++
 	}
 
-	if len(processedBlocks) > 0 {
-		logx.Info("BLOCK:ORDERING", "Processed", len(processedBlocks), "blocks, next expected slot:", ln.nextExpectedSlot)
+	if processedCount > 0 {
+		logx.Info("BLOCK:ORDERING", "Processed", processedCount, "blocks, next expected slot:", ln.nextExpectedSlot)
 	}
 
-	if len(processedBlocks) == 0 {
-		return nil
-	}
-	return processedBlocks[len(processedBlocks)-1]
+	return lastProcessed
 }
 
 func (ln *Libp2pNetwork) processBlock(blk *block.BroadcastedBlock, bs store.BlockStore, ld *ledger.Ledger) error {

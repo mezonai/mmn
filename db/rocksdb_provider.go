@@ -179,13 +179,11 @@ func (p *RocksDBProvider) IteratePrefix(prefix []byte, callback func(key, value 
 		key := keySlice.Data()
 		value := valueSlice.Data()
 
-		// Check if key still starts with prefix
-		if len(key) < len(prefix) || !bytes.HasPrefix(key, prefix) {
-			break
-		}
-
-		// Call callback function
-		if !callback(key, value) {
+		// Check prefix and invoke callback, always freeing CGO slices
+		stop := len(key) < len(prefix) || !bytes.HasPrefix(key, prefix) || !callback(key, value)
+		keySlice.Free()
+		valueSlice.Free()
+		if stop {
 			break
 		}
 

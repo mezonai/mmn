@@ -196,3 +196,21 @@ func TestGetBlockByRange_SkipsFinalizedEmptySlotsWithoutErrors(t *testing.T) {
 		t.Fatalf("expected 1 error for future slot 4, got %v", respFuture.Errors)
 	}
 }
+
+func TestGetBlockByNumber_PreservesNonSequentialRequestOrder(t *testing.T) {
+	srv, bs := newTestGRPCServer(t)
+	seedSparseBlocks(t, bs)
+
+	resp, err := srv.GetBlockByNumber(context.Background(), &pb.GetBlockByNumberRequest{
+		BlockNumbers: []uint64{3, 2, 1, 0},
+	})
+	if err != nil {
+		t.Fatalf("GetBlockByNumber returned unexpected error: %v", err)
+	}
+	if len(resp.Blocks) != 2 {
+		t.Fatalf("expected 2 blocks (slots 2 and 0), got %d", len(resp.Blocks))
+	}
+	if resp.Blocks[0].Slot != 2 || resp.Blocks[1].Slot != 0 {
+		t.Fatalf("expected requested order [2, 0], got [%d, %d]", resp.Blocks[0].Slot, resp.Blocks[1].Slot)
+	}
+}
