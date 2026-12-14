@@ -33,12 +33,15 @@ type SlotBoundary struct {
 type BlockStore interface {
 	Block(slot uint64) *block.Block
 	GetBatch(slots []uint64) (map[uint64]*block.Block, error)
+	IterateBlocks(fromSlot, toSlot uint64, fn func(*block.Block) bool) error
 	HasCompleteBlock(slot uint64) bool
 	LastEntryInfoAtSlot(slot uint64) (SlotBoundary, bool)
 	GetLatestFinalizedSlot() uint64
+	GetLatestFinalizedHash() [32]byte
 	GetLatestStoreSlot() uint64
 	AddBlockPending(b *block.BroadcastedBlock) error
 	FinalizeBlock(blk *block.Block, txMetas map[string]*types.TransactionMeta, addrAccount map[string]*types.Account, latestVersionContentHashMap map[string]string) error
+	AdvanceLatestFinalized(slot uint64, lastEntryHash [32]byte) error
 	GetConfirmations(blockSlot uint64) uint64
 	MustClose()
 	IsApplied(slot uint64) bool
@@ -51,6 +54,15 @@ type GenericBlockStore struct {
 
 	latestFinalized atomic.Uint64
 	latestStore     atomic.Uint64
+
+	latestHashMu        sync.RWMutex
+	latestFinalizedHash [32]byte
+	hasLatestHash       bool
+
+	// In-memory bounded cache for recent empty blocks (not persisted to DB).
+	emptyMu        sync.RWMutex
+	emptyBlocks    map[uint64]*block.Block
+	emptyFinalized map[uint64]struct{}
 
 	// Slot-specific lock: Key: slot number, Value: *sync.RWMutex
 	slotLocks sync.Map
@@ -68,11 +80,13 @@ func NewGenericBlockStore(provider db.DatabaseProvider, ts TxStore, txMetaStore 
 	}
 
 	store := &GenericBlockStore{
-		provider:    provider,
-		txStore:     ts,
-		eventRouter: eventRouter,
-		txMetaStore: txMetaStore,
-		accStore:    accStore,
+		provider:       provider,
+		txStore:        ts,
+		eventRouter:    eventRouter,
+		txMetaStore:    txMetaStore,
+		accStore:       accStore,
+		emptyBlocks:    make(map[uint64]*block.Block),
+		emptyFinalized: make(map[uint64]struct{}),
 	}
 
 	// Load existing metadata
@@ -89,7 +103,7 @@ func NewGenericBlockStore(provider db.DatabaseProvider, ts TxStore, txMetaStore 
 	return store, nil
 }
 
-// loadLatestFinalized loads the latest finalized slot from the database
+// loadLatestFinalized loads the latest finalized slot and hash from the database
 func (s *GenericBlockStore) loadLatestFinalized() error {
 	key := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalized)
 	value, err := s.provider.Get(key)
@@ -107,7 +121,22 @@ func (s *GenericBlockStore) loadLatestFinalized() error {
 		return fmt.Errorf("invalid latest finalized value length: %d", len(value))
 	}
 
-	s.latestFinalized.Store(binary.BigEndian.Uint64(value))
+	latestFinalized := binary.BigEndian.Uint64(value)
+	s.latestFinalized.Store(latestFinalized)
+
+	hashKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalizedHash)
+	hashValue, err := s.provider.Get(hashKey)
+	if err != nil {
+		return fmt.Errorf("failed to get latest finalized hash: %w", err)
+	}
+	if len(hashValue) == 32 {
+		var h [32]byte
+		copy(h[:], hashValue)
+		s.setLatestFinalizedHash(h)
+	} else if blk := s.blockFromDB(latestFinalized); blk != nil {
+		// Backward-compatible fallback for DBs upgraded from before latest_finalized_hash was persisted
+		s.setLatestFinalizedHash(blk.LastEntryHash())
+	}
 
 	key = []byte(PrefixBlockMeta + BlockMetaKeyLatestStore)
 	value, err = s.provider.Get(key)
@@ -116,7 +145,7 @@ func (s *GenericBlockStore) loadLatestFinalized() error {
 	}
 
 	if value == nil {
-		s.latestStore.Store(0)
+		s.latestStore.Store(latestFinalized)
 		return nil
 	}
 
@@ -124,8 +153,26 @@ func (s *GenericBlockStore) loadLatestFinalized() error {
 		return fmt.Errorf("invalid latest store value length: %d", len(value))
 	}
 
-	s.latestStore.Store(binary.BigEndian.Uint64(value))
+	latestStore := binary.BigEndian.Uint64(value)
+	if latestStore < latestFinalized {
+		latestStore = latestFinalized
+	}
+	s.latestStore.Store(latestStore)
 	return nil
+}
+
+func (s *GenericBlockStore) setLatestFinalizedHash(hash [32]byte) {
+	s.latestHashMu.Lock()
+	s.latestFinalizedHash = hash
+	s.hasLatestHash = true
+	s.latestHashMu.Unlock()
+}
+
+// GetLatestFinalizedHash returns the last entry hash of the latest finalized slot.
+func (s *GenericBlockStore) GetLatestFinalizedHash() [32]byte {
+	s.latestHashMu.RLock()
+	defer s.latestHashMu.RUnlock()
+	return s.latestFinalizedHash
 }
 
 // slotToBlockKey converts a slot number to a block storage key
@@ -185,8 +232,24 @@ func (s *GenericBlockStore) CleanupOldSlotLocks(keepRecentSlots uint64) {
 		deletedCount++
 	}
 
-	if deletedCount > 0 {
-		logx.Info("BLOCKSTORE", "Cleaned up", deletedCount, "slot locks older than", cleanupThreshold)
+	// Prune in-memory cache of old empty blocks and finalized markers
+	s.emptyMu.Lock()
+	emptyDeleted := 0
+	for slot := range s.emptyBlocks {
+		if slot < cleanupThreshold {
+			delete(s.emptyBlocks, slot)
+			emptyDeleted++
+		}
+	}
+	for slot := range s.emptyFinalized {
+		if slot < cleanupThreshold {
+			delete(s.emptyFinalized, slot)
+		}
+	}
+	s.emptyMu.Unlock()
+
+	if deletedCount > 0 || emptyDeleted > 0 {
+		logx.Info("BLOCKSTORE", "Cleaned up", deletedCount, "slot locks and", emptyDeleted, "cached empty blocks older than", cleanupThreshold)
 	}
 }
 
@@ -202,8 +265,7 @@ func (s *GenericBlockStore) StartPeriodicCleanup(keepRecentSlots uint64, cleanup
 	}
 }
 
-// Block retrieves a block by slot number
-func (s *GenericBlockStore) Block(slot uint64) *block.Block {
+func (s *GenericBlockStore) blockFromDB(slot uint64) *block.Block {
 	key := slotToBlockKey(slot)
 	value, err := s.provider.Get(key)
 	if err != nil {
@@ -224,7 +286,21 @@ func (s *GenericBlockStore) Block(slot uint64) *block.Block {
 	return &blk
 }
 
-// GetBatch retrieves multiple blocks by their slots using true batch operation
+// Block retrieves a block by slot number (checks recent in-memory empty block cache first, then DB)
+func (s *GenericBlockStore) Block(slot uint64) *block.Block {
+	s.emptyMu.RLock()
+	if blk, ok := s.emptyBlocks[slot]; ok {
+		cp := *blk
+		s.emptyMu.RUnlock()
+		return &cp
+	}
+	s.emptyMu.RUnlock()
+
+	return s.blockFromDB(slot)
+}
+
+// GetBatch retrieves multiple persisted blocks by their slots using true batch operation.
+// Reads from DB only so unpersisted empty blocks are not exposed to external/sync queries.
 func (s *GenericBlockStore) GetBatch(slots []uint64) (map[uint64]*block.Block, error) {
 	if len(slots) == 0 {
 		logx.Info("BLOCKSTORE", "GetBatch: no slots to retrieve")
@@ -268,8 +344,55 @@ func (s *GenericBlockStore) GetBatch(slots []uint64) (map[uint64]*block.Block, e
 	return blocks, nil
 }
 
+// IterateBlocks iterates over persisted blocks in [fromSlot, toSlot] in ascending slot order.
+func (s *GenericBlockStore) IterateBlocks(fromSlot, toSlot uint64, fn func(*block.Block) bool) error {
+	if fromSlot > toSlot {
+		return nil
+	}
+
+	prefix := []byte(PrefixBlock)
+	if iterable, ok := s.provider.(db.IterableProvider); ok {
+		return iterable.IteratePrefix(prefix, func(key, value []byte) bool {
+			if len(key) != len(prefix)+8 {
+				return true
+			}
+			slot := binary.BigEndian.Uint64(key[len(prefix):])
+			if slot < fromSlot {
+				return true
+			}
+			if slot > toSlot {
+				return false
+			}
+			var blk block.Block
+			if err := jsonx.Unmarshal(value, &blk); err != nil {
+				logx.Warn("BLOCKSTORE", fmt.Sprintf("IterateBlocks: failed to unmarshal block %d: %v", slot, err))
+				return true
+			}
+			return fn(&blk)
+		})
+	}
+
+	for slot := fromSlot; slot <= toSlot; slot++ {
+		blk := s.blockFromDB(slot)
+		if blk == nil {
+			continue
+		}
+		if !fn(blk) {
+			break
+		}
+	}
+	return nil
+}
+
 // HasCompleteBlock checks if a complete block exists at the given slot
 func (s *GenericBlockStore) HasCompleteBlock(slot uint64) bool {
+	s.emptyMu.RLock()
+	_, inCache := s.emptyBlocks[slot]
+	s.emptyMu.RUnlock()
+	if inCache {
+		return true
+	}
+
 	key := slotToBlockKey(slot)
 	exists, err := s.provider.Has(key)
 	if err != nil {
@@ -293,18 +416,31 @@ func (s *GenericBlockStore) GetLatestStoreSlot() uint64 {
 // LastEntryInfoAtSlot returns the slot boundary information for the given slot
 func (s *GenericBlockStore) LastEntryInfoAtSlot(slot uint64) (SlotBoundary, bool) {
 	blk := s.Block(slot)
-	if blk == nil {
-		return SlotBoundary{}, false
+	if blk != nil {
+		return SlotBoundary{
+			Slot: slot,
+			Hash: blk.LastEntryHash(),
+		}, true
 	}
 
-	lastEntryHash := blk.LastEntryHash()
-	return SlotBoundary{
-		Slot: slot,
-		Hash: lastEntryHash,
-	}, true
+	if slot == s.latestFinalized.Load() {
+		s.latestHashMu.RLock()
+		hasHash := s.hasLatestHash
+		hash := s.latestFinalizedHash
+		s.latestHashMu.RUnlock()
+		if hasHash {
+			return SlotBoundary{
+				Slot: slot,
+				Hash: hash,
+			}, true
+		}
+	}
+
+	return SlotBoundary{}, false
 }
 
-// AddBlockPending adds a pending block to the store
+// AddBlockPending adds a pending block to the store.
+// Empty blocks (slot > 0 with no transactions) are kept in memory only and not persisted to DB.
 func (s *GenericBlockStore) AddBlockPending(b *block.BroadcastedBlock) error {
 	if b == nil {
 		return fmt.Errorf("block cannot be nil")
@@ -317,9 +453,17 @@ func (s *GenericBlockStore) AddBlockPending(b *block.BroadcastedBlock) error {
 	defer slotLock.Unlock()
 	logx.Debug("BLOCKSTORE", fmt.Sprintf("Acquired lock for adding pending block at slot %d", slot))
 
+	// Check in-memory cache first
+	s.emptyMu.RLock()
+	_, inCache := s.emptyBlocks[slot]
+	s.emptyMu.RUnlock()
+	if inCache {
+		return fmt.Errorf("block at slot %d already exists", slot)
+	}
+
 	key := slotToBlockKey(slot)
 
-	// Check if block already exists
+	// Check if block already exists in DB
 	exists, err := s.provider.Has(key)
 	if err != nil {
 		return fmt.Errorf("failed to check block existence: %w", err)
@@ -329,6 +473,22 @@ func (s *GenericBlockStore) AddBlockPending(b *block.BroadcastedBlock) error {
 		return fmt.Errorf("block at slot %d already exists", slot)
 	}
 	logx.Debug("BLOCKSTORE", fmt.Sprintf("OK, block does not exist at slot %d", slot))
+
+	// Keep empty non-genesis blocks in memory only (skip DB persistence)
+	if slot > 0 && b.IsEmpty() {
+		blk := utils.BroadcastedBlockToBlock(b)
+		s.emptyMu.Lock()
+		s.emptyBlocks[slot] = blk
+		s.emptyMu.Unlock()
+
+		if slot > s.latestStore.Load() {
+			s.latestStore.Store(slot)
+		}
+
+		monitoring.RecordTxInBlock(0)
+		logx.Debug("BLOCKSTORE", fmt.Sprintf("Cached empty pending block in memory at slot %d (skipped DB write)", slot))
+		return nil
+	}
 
 	// Get batch from provider
 	batch := s.provider.Batch()
@@ -409,6 +569,13 @@ func (s *GenericBlockStore) AddBlockPending(b *block.BroadcastedBlock) error {
 
 // IsApplied checks if a slot has been finalized
 func (s *GenericBlockStore) IsApplied(slot uint64) bool {
+	s.emptyMu.RLock()
+	_, inCache := s.emptyFinalized[slot]
+	s.emptyMu.RUnlock()
+	if inCache {
+		return true
+	}
+
 	// Check if this specific slot has been finalized
 	key := slotToFinalizedKey(slot)
 	exists, err := s.provider.Has(key)
@@ -420,7 +587,8 @@ func (s *GenericBlockStore) IsApplied(slot uint64) bool {
 	return exists
 }
 
-// FinalizeBlock stores transaction metas and account states, marking the block as finalized
+// FinalizeBlock stores transaction metas and account states, marking the block as finalized.
+// For empty non-genesis blocks, only fixed-size latest_finalized metadata keys are updated in DB.
 func (s *GenericBlockStore) FinalizeBlock(blk *block.Block, txMetas map[string]*types.TransactionMeta, addrAccount map[string]*types.Account, latestVersionContentHashMap map[string]string) error {
 	slot := blk.Slot
 	if !s.HasCompleteBlock(slot) {
@@ -430,6 +598,41 @@ func (s *GenericBlockStore) FinalizeBlock(blk *block.Block, txMetas map[string]*
 	slotLock := s.getSlotLock(slot)
 	slotLock.Lock()
 	defer slotLock.Unlock()
+
+	lastEntryHash := blk.LastEntryHash()
+	isEmptyNonGenesis := slot > 0 && blk.IsEmpty() &&
+		len(txMetas) == 0 && len(addrAccount) == 0 && len(latestVersionContentHashMap) == 0
+
+	if isEmptyNonGenesis {
+		blkCopy := *blk
+		blkCopy.Status = block.BlockFinalized
+		s.emptyMu.Lock()
+		s.emptyBlocks[slot] = &blkCopy
+		s.emptyFinalized[slot] = struct{}{}
+		s.emptyMu.Unlock()
+
+		currentLatest := s.latestFinalized.Load()
+		if slot > currentLatest {
+			batch := s.provider.Batch()
+			defer batch.Close()
+
+			metaKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalized)
+			metaValue := make([]byte, 8)
+			binary.BigEndian.PutUint64(metaValue, slot)
+			batch.Put(metaKey, metaValue)
+
+			hashKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalizedHash)
+			batch.Put(hashKey, lastEntryHash[:])
+
+			if err := batch.Write(); err != nil {
+				return fmt.Errorf("failed to write finalized metadata for empty slot %d: %w", slot, err)
+			}
+			s.latestFinalized.Store(slot)
+			s.setLatestFinalizedHash(lastEntryHash)
+			monitoring.SetBlockHeight(slot)
+		}
+		return nil
+	}
 
 	batch := s.provider.Batch()
 	defer batch.Close()
@@ -476,21 +679,64 @@ func (s *GenericBlockStore) FinalizeBlock(blk *block.Block, txMetas map[string]*
 	batch.Put(finalizedKey, finalizedValue)
 
 	currentLatest := s.latestFinalized.Load()
-	if slot > currentLatest {
+	updateLatest := slot > currentLatest || (slot == 0 && currentLatest == 0)
+	if updateLatest {
 		metaKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalized)
 		metaValue := make([]byte, 8)
 		binary.BigEndian.PutUint64(metaValue, slot)
 		batch.Put(metaKey, metaValue)
+
+		hashKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalizedHash)
+		batch.Put(hashKey, lastEntryHash[:])
 	}
 
 	// Batch write all changes
 	if err := batch.Write(); err != nil {
 		return fmt.Errorf("failed to write batch: %w", err)
 	}
-	s.latestFinalized.Store(slot)
-	// Update block height metric
-	monitoring.SetBlockHeight(slot)
+	if updateLatest {
+		s.latestFinalized.Store(slot)
+		s.setLatestFinalizedHash(lastEntryHash)
+		// Update block height metric
+		monitoring.SetBlockHeight(slot)
+	}
 
+	return nil
+}
+
+// AdvanceLatestFinalized fast-forwards the persisted latest finalized slot and PoH seed hash
+// (used when P2P sync finishes and trailing slots are unpersisted empty blocks).
+func (s *GenericBlockStore) AdvanceLatestFinalized(slot uint64, lastEntryHash [32]byte) error {
+	if slot <= s.latestFinalized.Load() {
+		return nil
+	}
+
+	batch := s.provider.Batch()
+	defer batch.Close()
+
+	metaKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalized)
+	metaValue := make([]byte, 8)
+	binary.BigEndian.PutUint64(metaValue, slot)
+	batch.Put(metaKey, metaValue)
+
+	hashKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestFinalizedHash)
+	batch.Put(hashKey, lastEntryHash[:])
+
+	if slot > s.latestStore.Load() {
+		storeKey := []byte(PrefixBlockMeta + BlockMetaKeyLatestStore)
+		batch.Put(storeKey, metaValue)
+	}
+
+	if err := batch.Write(); err != nil {
+		return fmt.Errorf("failed to advance latest finalized to slot %d: %w", slot, err)
+	}
+
+	s.latestFinalized.Store(slot)
+	s.setLatestFinalizedHash(lastEntryHash)
+	if slot > s.latestStore.Load() {
+		s.latestStore.Store(slot)
+	}
+	monitoring.SetBlockHeight(slot)
 	return nil
 }
 

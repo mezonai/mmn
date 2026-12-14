@@ -444,6 +444,9 @@ func (s *server) GetBlockByNumber(ctx context.Context, in *pb.GetBlockByNumberRe
 		}, nil
 	}
 
+	// Capture latest finalized slot before reading so finalized empty slots can be omitted cleanly.
+	latestFinalized := s.blockStore.GetLatestFinalizedSlot()
+
 	// Use batch operation to get all blocks - single CGO call!
 	blockMap, err := s.blockStore.GetBatch(in.BlockNumbers)
 	if err != nil {
@@ -451,15 +454,19 @@ func (s *server) GetBlockByNumber(ctx context.Context, in *pb.GetBlockByNumberRe
 		return nil, status.Errorf(codes.Internal, "failed to batch get blocks: %v", err)
 	}
 
-	// Collect ALL transaction hashes from ALL blocks first
+	// Collect ALL transaction hashes from ALL existing blocks first
 	var allTxHashes []string
 	blockTxMap := make(map[uint64][]string) // Map slot to its tx hashes
 
 	for _, slot := range in.BlockNumbers {
 		block, exists := blockMap[slot]
 		if !exists {
-			logx.Error("GRPC SERVER", fmt.Sprintf("block %d not found", slot))
-			return nil, status.Errorf(codes.NotFound, "block %d not found", slot)
+			if slot > latestFinalized {
+				logx.Error("GRPC SERVER", fmt.Sprintf("block %d not found (latest finalized: %d)", slot, latestFinalized))
+				return nil, status.Errorf(codes.NotFound, "block %d not found", slot)
+			}
+			// Finalized empty block (not persisted to DB): omit without error
+			continue
 		}
 
 		var blockTxHashes []string
@@ -488,10 +495,13 @@ func (s *server) GetBlockByNumber(ctx context.Context, in *pb.GetBlockByNumberRe
 		txMap[tx.Hash()] = tx
 	}
 
-	// Build response blocks in the same order as requested
-	blocks := make([]*pb.Block, 0, len(in.BlockNumbers))
+	// Build response blocks in the same order as requested (omitting finalized empty slots)
+	blocks := make([]*pb.Block, 0, len(blockMap))
 	for _, slot := range in.BlockNumbers {
-		block := blockMap[slot]
+		block, exists := blockMap[slot]
+		if !exists {
+			continue
+		}
 		blockTxHashes := blockTxMap[slot]
 
 		// Build transaction data for this block
@@ -567,6 +577,8 @@ func (s *server) GetBlockByRange(ctx context.Context, in *pb.GetBlockByRangeRequ
 		slots = append(slots, slot)
 	}
 
+	latestFinalized := s.blockStore.GetLatestFinalizedSlot()
+
 	// Use batch operation to get all blocks - single CGO call!
 	blockMap, err := s.blockStore.GetBatch(slots)
 	if err != nil {
@@ -581,8 +593,10 @@ func (s *server) GetBlockByRange(ctx context.Context, in *pb.GetBlockByRangeRequ
 	for _, slot := range slots {
 		block, exists := blockMap[slot]
 		if !exists {
-			logx.Error("GRPC SERVER", fmt.Sprintf("Block %d not found, skipping", slot))
-			errs = append(errs, fmt.Sprintf("Block %d not found, skipping", slot))
+			if slot > latestFinalized {
+				logx.Error("GRPC SERVER", fmt.Sprintf("Block %d not found, skipping", slot))
+				errs = append(errs, fmt.Sprintf("Block %d not found, skipping", slot))
+			}
 			continue
 		}
 

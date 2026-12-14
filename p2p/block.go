@@ -140,15 +140,21 @@ func (ln *Libp2pNetwork) handleBlockSyncRequestStream(s network.Stream) {
 	batchCount := 0
 	totalBlocks := 0
 	processedBlocks := 0
+	reachedEOF := false
 
 	for {
 		var blocks []*block.BroadcastedBlock
 		if err := decoder.Decode(&blocks); err != nil {
 			if errors.Is(err, io.EOF) {
+				reachedEOF = true
 				break
 			}
 			logx.Error("NETWORK:SYNC BLOCK", "Failed to decode blocks array: ", err.Error())
 			break
+		}
+
+		if len(blocks) == 0 {
+			continue
 		}
 
 		logx.Info("NETWORK:SYNC BLOCK", "Received batch of", len(blocks), "blocks, from slot", blocks[0].Slot, "to slot", blocks[len(blocks)-1].Slot)
@@ -181,6 +187,27 @@ func (ln *Libp2pNetwork) handleBlockSyncRequestStream(s network.Stream) {
 		delete(ln.syncRequests, syncRequest.RequestID)
 	}
 	ln.syncTrackerMu.Unlock()
+
+	// If the sync stream completed cleanly and trailing slots were empty (unpersisted),
+	// fast-forward latestFinalized to worldLatestSlot and start core services.
+	if reachedEOF && !ln.IsNodeReady() && ln.worldLatestSlot > 0 {
+		if ln.worldLatestSlot > ln.blockStore.GetLatestFinalizedSlot() {
+			if err := ln.blockStore.AdvanceLatestFinalized(ln.worldLatestSlot, ln.worldLatestSlotHash); err != nil {
+				logx.Error("NETWORK:SYNC BLOCK", "Failed to advance latest finalized after sync EOF:", err)
+			}
+		}
+		finalSlot := ln.blockStore.GetLatestFinalizedSlot()
+		seedHash := ln.worldLatestSlotHash
+		if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(finalSlot); ok {
+			seedHash = boundary.Hash
+		}
+		ln.enableFullModeOnce.Do(func() {
+			if ln.OnForceResetPOH != nil {
+				ln.OnForceResetPOH(seedHash, finalSlot)
+			}
+			ln.startCoreServices(ln.ctx)
+		})
+	}
 
 	logx.Info("NETWORK:SYNC BLOCK", "Completed stream for request:", syncRequest.RequestID, "total batches:", batchCount, "total blocks:", totalBlocks, "processed:", processedBlocks)
 }
@@ -299,11 +326,9 @@ func (ln *Libp2pNetwork) sendBlocksOverStream(req SyncRequest, targetPeer peer.I
 	var batch []*block.BroadcastedBlock
 	totalBlocksSent := 0
 	currentFromSlot := req.FromSlot
-	currentToSlot := req.ToSlot
 
-	// Use iterative approach instead of recursion to prevent goroutine leaks
+	// Stream persisted (non-empty) blocks in ascending slot order without probing every empty slot.
 	for {
-		// Check context cancellation
 		select {
 		case <-ctx.Done():
 			logx.Warn("NETWORK:SYNC BLOCK", "Context canceled, stopping sync for peer:", targetPeer.String())
@@ -311,37 +336,41 @@ func (ln *Libp2pNetwork) sendBlocksOverStream(req SyncRequest, targetPeer peer.I
 		default:
 		}
 
-		// Refresh latest slot for each iteration
 		localLatestSlot = ln.blockStore.GetLatestFinalizedSlot()
-
-		// Safety check to prevent infinite loop
 		if currentFromSlot > localLatestSlot {
 			break
 		}
 
-		// Adjust currentToSlot if it exceeds local latest slot
-		if currentToSlot > localLatestSlot {
-			currentToSlot = localLatestSlot
-		}
-
-		slot := currentFromSlot
-		for slot <= currentToSlot {
-			blk := ln.blockStore.Block(slot)
-			if blk != nil {
-				broadcastedBlock := ln.convertBlockToBroadcastedBlock(blk)
-				batch = append(batch, broadcastedBlock)
+		var sendErr error
+		iterErr := ln.blockStore.IterateBlocks(currentFromSlot, localLatestSlot, func(blk *block.Block) bool {
+			select {
+			case <-ctx.Done():
+				sendErr = ctx.Err()
+				return false
+			default:
 			}
+
+			broadcastedBlock := ln.convertBlockToBroadcastedBlock(blk)
+			batch = append(batch, broadcastedBlock)
 
 			if len(batch) >= int(SyncBlocksBatchSize) {
 				if err := ln.sendBlockBatchStream(batch, stream); err != nil {
 					logx.Error("NETWORK:SYNC BLOCK", "Failed to send batch:", err)
-					return
+					sendErr = err
+					return false
 				}
 				totalBlocksSent += len(batch)
 				batch = batch[:0]
 			}
+			return true
+		})
 
-			slot++
+		if sendErr != nil {
+			return
+		}
+		if iterErr != nil {
+			logx.Error("NETWORK:SYNC BLOCK", "Failed to iterate blocks for sync:", iterErr)
+			return
 		}
 
 		if len(batch) > 0 {
@@ -353,9 +382,7 @@ func (ln *Libp2pNetwork) sendBlocksOverStream(req SyncRequest, targetPeer peer.I
 			batch = batch[:0]
 		}
 
-		// Jump to next batch
-		currentFromSlot = currentToSlot + 1
-		currentToSlot = currentFromSlot + SyncBlocksBatchSize - 1
+		currentFromSlot = localLatestSlot + 1
 	}
 
 	logx.Info("NETWORK:SYNC BLOCK", "Completed sync for peer:", targetPeer.String(), "total blocks sent:", totalBlocksSent)
@@ -388,9 +415,13 @@ func (ln *Libp2pNetwork) HandleLatestSlotTopic(ctx context.Context, sub *pubsub.
 			}
 
 			latestSlot := ln.getLocalLatestSlot()
+			var latestSlotHash [32]byte
+			if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(latestSlot); ok {
+				latestSlotHash = boundary.Hash
+			}
 			latestPohSlot := ln.OnGetLatestPohSlot()
 
-			ln.sendLatestSlotResponse(msg.ReceivedFrom, latestSlot, latestPohSlot)
+			ln.sendLatestSlotResponse(msg.ReceivedFrom, latestSlot, latestSlotHash, latestPohSlot)
 		}
 	}
 }
@@ -438,7 +469,7 @@ func (ln *Libp2pNetwork) getLocalLatestSlot() uint64 {
 	return ln.blockStore.GetLatestFinalizedSlot()
 }
 
-func (ln *Libp2pNetwork) sendLatestSlotResponse(targetPeer peer.ID, latestSlot, latestPohSlot uint64) {
+func (ln *Libp2pNetwork) sendLatestSlotResponse(targetPeer peer.ID, latestSlot uint64, latestSlotHash [32]byte, latestPohSlot uint64) {
 	stream, err := ln.host.NewStream(context.Background(), targetPeer, LatestSlotProtocol)
 	if err != nil {
 		logx.Error("NETWORK:LATEST SLOT", "Failed to open stream to peer:", err)
@@ -447,9 +478,10 @@ func (ln *Libp2pNetwork) sendLatestSlotResponse(targetPeer peer.ID, latestSlot, 
 	defer stream.Close()
 
 	response := LatestSlotResponse{
-		LatestSlot:    latestSlot,
-		LatestPohSlot: latestPohSlot,
-		PeerID:        ln.host.ID().String(),
+		LatestSlot:     latestSlot,
+		LatestSlotHash: latestSlotHash,
+		LatestPohSlot:  latestPohSlot,
+		PeerID:         ln.host.ID().String(),
 	}
 
 	data, err := jsonx.Marshal(response)
@@ -476,7 +508,7 @@ func (ln *Libp2pNetwork) handleLatestSlotStream(s network.Stream) {
 	}
 
 	if ln.onLatestSlotReceived != nil {
-		if err := ln.onLatestSlotReceived(response.LatestSlot, response.LatestPohSlot, response.PeerID); err != nil {
+		if err := ln.onLatestSlotReceived(response.LatestSlot, response.LatestSlotHash, response.LatestPohSlot, response.PeerID); err != nil {
 			logx.Error("NETWORK:LATEST SLOT", "Error in latest slot callback:", err)
 		}
 	}

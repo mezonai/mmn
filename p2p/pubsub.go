@@ -115,23 +115,7 @@ func (ln *Libp2pNetwork) SetupCallbacks(ld *ledger.Ledger, privKey ed25519.Priva
 			return nil
 		},
 		OnEmptyBlockReceived: func(blocks []*block.BroadcastedBlock) error {
-			logx.Info("EMPTY_BLOCK", "Processing", len(blocks), "empty blocks")
-
-			for _, blk := range blocks {
-				if blk == nil {
-					continue
-				}
-
-				if existingBlock := bs.HasCompleteBlock(blk.Slot); existingBlock {
-					continue
-				}
-
-				if err := bs.AddBlockPending(blk); err != nil {
-					logx.Error("EMPTY_BLOCK", "Failed to save empty block to store:", err)
-					continue
-				}
-			}
-
+			logx.Debug("EMPTY_BLOCK", "Ignoring", len(blocks), "received empty blocks (empty blocks are not persisted)")
 			return nil
 		},
 		OnVoteReceived: func(vote *consensus.Vote) error {
@@ -183,10 +167,11 @@ func (ln *Libp2pNetwork) SetupCallbacks(ld *ledger.Ledger, privKey ed25519.Priva
 
 			return nil
 		},
-		OnLatestSlotReceived: func(latestSlot uint64, latestPohSlot uint64, peerID string) error {
+		OnLatestSlotReceived: func(latestSlot uint64, latestSlotHash [32]byte, latestPohSlot uint64, peerID string) error {
 			if ln.worldLatestSlot < latestSlot {
 				logx.Info("NETWORK:LATEST SLOT", "data: ", latestSlot, "peerId", peerID)
 				ln.worldLatestSlot = latestSlot
+				ln.worldLatestSlotHash = latestSlotHash
 			}
 
 			if ln.worldLatestPohSlot < latestPohSlot {
@@ -276,8 +261,8 @@ func (ln *Libp2pNetwork) startImmediatelyFromLocalLatestSlot() {
 	latest := ln.blockStore.GetLatestFinalizedSlot()
 	var seed [32]byte
 	if latest > 0 {
-		if blk := ln.blockStore.Block(latest); blk != nil {
-			seed = blk.LastEntryHash()
+		if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(latest); ok {
+			seed = boundary.Hash
 		}
 	}
 	if ln.OnForceResetPOH != nil {
@@ -401,8 +386,8 @@ func (ln *Libp2pNetwork) handlePohResetIfNeeded(localLatestSlot uint64) bool {
 		if localLatestSlot >= ln.worldLatestPohSlot {
 			logx.Info("NETWORK", "Local latest slot is equal to world latest POH slot, forcing reset POH")
 			var seed [32]byte
-			if blk := ln.blockStore.Block(localLatestSlot); blk != nil {
-				seed = blk.LastEntryHash()
+			if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(localLatestSlot); ok {
+				seed = boundary.Hash
 			}
 			if ln.OnForceResetPOH != nil {
 				ln.OnForceResetPOH(seed, localLatestSlot)
