@@ -45,9 +45,35 @@ func (b *Block) LastEntryHash() [32]byte {
 	return b.Entries[len(b.Entries)-1].Hash
 }
 
+// IsEmpty reports whether the block contains no transactions.
+func (b *Block) IsEmpty() bool {
+	if b == nil {
+		return true
+	}
+	for _, e := range b.Entries {
+		if len(e.TxHashes) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 type BroadcastedBlock struct {
 	BlockCore
 	Entries []poh.Entry
+}
+
+// IsEmpty reports whether the broadcasted block contains no transactions.
+func (b *BroadcastedBlock) IsEmpty() bool {
+	if b == nil {
+		return true
+	}
+	for _, e := range b.Entries {
+		if len(e.Transactions) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // HashString returns the block hash as a hex string

@@ -115,23 +115,7 @@ func (ln *Libp2pNetwork) SetupCallbacks(ld *ledger.Ledger, privKey ed25519.Priva
 			return nil
 		},
 		OnEmptyBlockReceived: func(blocks []*block.BroadcastedBlock) error {
-			logx.Info("EMPTY_BLOCK", "Processing", len(blocks), "empty blocks")
-
-			for _, blk := range blocks {
-				if blk == nil {
-					continue
-				}
-
-				if existingBlock := bs.HasCompleteBlock(blk.Slot); existingBlock {
-					continue
-				}
-
-				if err := bs.AddBlockPending(blk); err != nil {
-					logx.Error("EMPTY_BLOCK", "Failed to save empty block to store:", err)
-					continue
-				}
-			}
-
+			logx.Debug("EMPTY_BLOCK", "Ignoring", len(blocks), "received empty blocks (empty blocks are not persisted)")
 			return nil
 		},
 		OnVoteReceived: func(vote *consensus.Vote) error {
@@ -167,9 +151,10 @@ func (ln *Libp2pNetwork) SetupCallbacks(ld *ledger.Ledger, privKey ed25519.Priva
 			}
 
 			if !ln.IsNodeReady() && latestProcessed != nil {
+				worldLatestSlot := ln.getWorldLatestSlot()
 				gap := uint64(0)
-				if ln.worldLatestSlot > latestProcessed.Slot {
-					gap = ln.worldLatestSlot - latestProcessed.Slot
+				if worldLatestSlot > latestProcessed.Slot {
+					gap = worldLatestSlot - latestProcessed.Slot
 				}
 
 				if gap <= ReadyGapThreshold {
@@ -183,15 +168,13 @@ func (ln *Libp2pNetwork) SetupCallbacks(ld *ledger.Ledger, privKey ed25519.Priva
 
 			return nil
 		},
-		OnLatestSlotReceived: func(latestSlot uint64, latestPohSlot uint64, peerID string) error {
-			if ln.worldLatestSlot < latestSlot {
+		OnLatestSlotReceived: func(latestSlot uint64, latestSlotHash [32]byte, latestPohSlot uint64, peerID string) error {
+			updatedSlot, updatedPohSlot := ln.updateWorldSlots(latestSlot, latestSlotHash, latestPohSlot)
+			if updatedSlot {
 				logx.Info("NETWORK:LATEST SLOT", "data: ", latestSlot, "peerId", peerID)
-				ln.worldLatestSlot = latestSlot
 			}
-
-			if ln.worldLatestPohSlot < latestPohSlot {
+			if updatedPohSlot {
 				logx.Info("NETWORK:LATEST POH SLOT", "data: ", latestPohSlot, "peerId", peerID)
-				ln.worldLatestPohSlot = latestPohSlot
 			}
 
 			return nil
@@ -276,14 +259,47 @@ func (ln *Libp2pNetwork) startImmediatelyFromLocalLatestSlot() {
 	latest := ln.blockStore.GetLatestFinalizedSlot()
 	var seed [32]byte
 	if latest > 0 {
-		if blk := ln.blockStore.Block(latest); blk != nil {
-			seed = blk.LastEntryHash()
+		if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(latest); ok {
+			seed = boundary.Hash
 		}
 	}
 	if ln.OnForceResetPOH != nil {
 		ln.OnForceResetPOH(seed, latest)
 	}
 	ln.startCoreServices(ln.ctx)
+}
+
+func (ln *Libp2pNetwork) getWorldLatestSlot() uint64 {
+	ln.worldSlotMu.RLock()
+	defer ln.worldSlotMu.RUnlock()
+	return ln.worldLatestSlot
+}
+
+func (ln *Libp2pNetwork) getWorldLatestPohSlot() uint64 {
+	ln.worldSlotMu.RLock()
+	defer ln.worldSlotMu.RUnlock()
+	return ln.worldLatestPohSlot
+}
+
+func (ln *Libp2pNetwork) getWorldSlots() (latestSlot uint64, latestPohSlot uint64) {
+	ln.worldSlotMu.RLock()
+	defer ln.worldSlotMu.RUnlock()
+	return ln.worldLatestSlot, ln.worldLatestPohSlot
+}
+
+func (ln *Libp2pNetwork) updateWorldSlots(latestSlot uint64, latestSlotHash [32]byte, latestPohSlot uint64) (updatedSlot bool, updatedPohSlot bool) {
+	ln.worldSlotMu.Lock()
+	defer ln.worldSlotMu.Unlock()
+	if ln.worldLatestSlot < latestSlot {
+		ln.worldLatestSlot = latestSlot
+		ln.worldLatestSlotHash = latestSlotHash
+		updatedSlot = true
+	}
+	if ln.worldLatestPohSlot < latestPohSlot {
+		ln.worldLatestPohSlot = latestPohSlot
+		updatedPohSlot = true
+	}
+	return updatedSlot, updatedPohSlot
 }
 
 func (ln *Libp2pNetwork) startAfterSyncWithPeers(ctx context.Context) {
@@ -305,7 +321,7 @@ func (ln *Libp2pNetwork) startAfterSyncWithPeers(ctx context.Context) {
 	localLatestSlot := ln.blockStore.GetLatestFinalizedSlot()
 
 	if localLatestSlot == 0 {
-		if ln.worldLatestSlot == 0 {
+		if ln.getWorldLatestSlot() == 0 {
 			if !ln.ensureWorldLatestSlotInitialized(ctx) {
 				ln.enableFullModeOnce.Do(func() {
 					logx.Info("NETWORK", "No world latest slot discovered; starting PoH/Validator for genesis")
@@ -337,7 +353,7 @@ func (ln *Libp2pNetwork) startAfterSyncWithPeers(ctx context.Context) {
 
 	// Handle node crash, should catchup to world latest slot
 	ln.waitUntilSyncWindowAligned(ctx)
-	if localLatestSlot < ln.worldLatestSlot {
+	if localLatestSlot < ln.getWorldLatestSlot() {
 		logx.Info("NETWORK", "Local latest slot is less than world latest slot, requesting block sync from latest")
 		err := ln.RequestBlockSyncFromLatest(ln.ctx)
 		if err != nil {
@@ -353,12 +369,12 @@ func (ln *Libp2pNetwork) startAfterSyncWithPeers(ctx context.Context) {
 }
 
 func (ln *Libp2pNetwork) ensureWorldLatestSlotInitialized(ctx context.Context) bool {
-	if ln.worldLatestSlot > 0 {
+	if ln.getWorldLatestSlot() > 0 {
 		return true
 	}
 	retryCount := 0
 	for retryCount < InitRequestLatestSlotMaxRetries {
-		if ln.worldLatestSlot > 0 {
+		if ln.getWorldLatestSlot() > 0 {
 			break
 		}
 		_, err := ln.RequestLatestSlotFromPeers(ctx)
@@ -368,16 +384,18 @@ func (ln *Libp2pNetwork) ensureWorldLatestSlotInitialized(ctx context.Context) b
 		time.Sleep(WaitWorldLatestSlotTimeInterval)
 		retryCount++
 	}
-	return ln.worldLatestSlot > 0
+	return ln.getWorldLatestSlot() > 0
 }
 
 // isSyncWindowAligned checks if PoH slot and finalized slot are aligned sufficiently to start syncing
 func (ln *Libp2pNetwork) isSyncWindowAligned() bool {
-	return ln.worldLatestSlot > 0 &&
-		!ln.isLeaderOfSlot(ln.worldLatestSlot) &&
-		ln.worldLatestPohSlot > 0 &&
-		!ln.isLeaderOfSlot(ln.worldLatestPohSlot) &&
-		ln.worldLatestPohSlot-ln.worldLatestSlot <= LatestSlotSyncGapThreshold
+	worldLatestSlot, worldLatestPohSlot := ln.getWorldSlots()
+	return worldLatestSlot > 0 &&
+		!ln.isLeaderOfSlot(worldLatestSlot) &&
+		worldLatestPohSlot > 0 &&
+		!ln.isLeaderOfSlot(worldLatestPohSlot) &&
+		worldLatestPohSlot >= worldLatestSlot &&
+		worldLatestPohSlot-worldLatestSlot <= LatestSlotSyncGapThreshold
 }
 
 func (ln *Libp2pNetwork) waitUntilSyncWindowAligned(ctx context.Context) {
@@ -391,18 +409,19 @@ func (ln *Libp2pNetwork) waitUntilSyncWindowAligned(ctx context.Context) {
 }
 
 func (ln *Libp2pNetwork) waitForWorldPohSlot() {
-	for ln.worldLatestPohSlot <= 0 {
+	for ln.getWorldLatestPohSlot() <= 0 {
 		time.Sleep(WaitWorldLatestSlotTimeInterval)
 	}
 }
 
 func (ln *Libp2pNetwork) handlePohResetIfNeeded(localLatestSlot uint64) bool {
-	if ln.worldLatestPohSlot > 0 {
-		if localLatestSlot >= ln.worldLatestPohSlot {
+	worldLatestPohSlot := ln.getWorldLatestPohSlot()
+	if worldLatestPohSlot > 0 {
+		if localLatestSlot >= worldLatestPohSlot {
 			logx.Info("NETWORK", "Local latest slot is equal to world latest POH slot, forcing reset POH")
 			var seed [32]byte
-			if blk := ln.blockStore.Block(localLatestSlot); blk != nil {
-				seed = blk.LastEntryHash()
+			if boundary, ok := ln.blockStore.LastEntryInfoAtSlot(localLatestSlot); ok {
+				seed = boundary.Hash
 			}
 			if ln.OnForceResetPOH != nil {
 				ln.OnForceResetPOH(seed, localLatestSlot)
@@ -415,6 +434,9 @@ func (ln *Libp2pNetwork) handlePohResetIfNeeded(localLatestSlot uint64) bool {
 }
 
 func (ln *Libp2pNetwork) SetupPubSubTopics(ctx context.Context) {
+	if ln.pubsub == nil {
+		return
+	}
 	var err error
 
 	if ln.topicBlocks, err = ln.pubsub.Join(TopicBlocks); err == nil {
