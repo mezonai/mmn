@@ -193,6 +193,12 @@ func (p *RocksDBProvider) IteratePrefix(prefix []byte, callback func(key, value 
 	return iter.Err()
 }
 
+// Compact runs a full compaction across the entire RocksDB key space.
+func (p *RocksDBProvider) Compact() error {
+	p.db.CompactRange(grocksdb.Range{Start: nil, Limit: nil})
+	return nil
+}
+
 // RocksDBBatch implements DatabaseBatch for RocksDB
 type RocksDBBatch struct {
 	batch    *grocksdb.WriteBatch

@@ -36,6 +36,15 @@ type IterableProvider interface {
 	IteratePrefix(prefix []byte, callback func(key, value []byte) bool) error
 }
 
+// CompactableProvider extends DatabaseProvider with full-range compaction
+// to reclaim disk space after bulk deletions (such as offline pruning).
+type CompactableProvider interface {
+	DatabaseProvider
+
+	// Compact runs a full compaction across the entire key space.
+	Compact() error
+}
+
 // DatabaseBatch provides atomic batch operations
 type DatabaseBatch interface {
 	// Put adds a key-value pair to the batch
