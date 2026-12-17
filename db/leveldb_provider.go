@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/util"
 )
 
 // LevelDBProvider implements DatabaseProvider for LevelDB
@@ -122,6 +123,11 @@ func (p *LevelDBProvider) IteratePrefix(prefix []byte, callback func(key, value 
 	}
 
 	return iter.Error()
+}
+
+// Compact runs a full compaction across the entire LevelDB key space.
+func (p *LevelDBProvider) Compact() error {
+	return p.db.CompactRange(util.Range{Start: nil, Limit: nil})
 }
 
 // LevelDBBatch implements DatabaseBatch for LevelDB
