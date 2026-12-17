@@ -1,8 +1,10 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/mezonai/mmn/block"
@@ -208,5 +210,190 @@ func TestPruneEmptyBlocks_ClampsStaleLatestStoreAndKeepsCorruptEntries(t *testin
 	}
 	if got := binary.BigEndian.Uint64(storeVal); got != 3 {
 		t.Fatalf("expected latest_store clamped to 3, got %d", got)
+	}
+}
+
+func TestPruneEmptyBlocks_EmptyDBWithoutLatestFinalized(t *testing.T) {
+	provider, _, _, _, _ := newTestStores(t)
+
+	// Unfinalized block exists without latest_finalized metadata.
+	pending1 := utils.BroadcastedBlockToBlock(makeTickBlock(1, [32]byte{}))
+	seedLegacyBlock(t, provider, pending1, false)
+
+	stats, err := PruneEmptyBlocks(provider, PruneOptions{DryRun: false, Compact: true})
+	if err != nil {
+		t.Fatalf("PruneEmptyBlocks on empty-meta DB failed: %v", err)
+	}
+	if stats.Scanned != 1 || stats.Pruned != 0 || stats.Kept != 1 || stats.KeptUnfinalized != 1 || stats.SavedLatestHash || stats.Compacted {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if exists, _ := provider.Has(slotToBlockKey(1)); !exists {
+		t.Fatalf("unfinalized slot 1 must be kept when latest_finalized is absent")
+	}
+}
+
+func TestPruneEmptyBlocks_GenesisOnlyDB(t *testing.T) {
+	provider, _, _, _, _ := newTestStores(t)
+
+	genesis := utils.BroadcastedBlockToBlock(makeTickBlock(0, [32]byte{}))
+	seedLegacyBlock(t, provider, genesis, true)
+	putMetaSlot(t, provider, BlockMetaKeyLatestFinalized, 0)
+
+	stats, err := PruneEmptyBlocks(provider, PruneOptions{DryRun: false, Compact: true})
+	if err != nil {
+		t.Fatalf("PruneEmptyBlocks on genesis-only DB failed: %v", err)
+	}
+	if stats.Scanned != 1 || stats.Pruned != 0 || stats.Kept != 1 || !stats.SavedLatestHash || stats.Compacted {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+	if exists, _ := provider.Has(slotToBlockKey(0)); !exists {
+		t.Fatalf("genesis slot 0 must be preserved")
+	}
+}
+
+func TestPruneEmptyBlocks_ClampsLatestStoreBehindLatestFinalized(t *testing.T) {
+	provider, _, _, _, _ := newTestStores(t)
+
+	genesis := utils.BroadcastedBlockToBlock(makeTickBlock(0, [32]byte{}))
+	empty1 := utils.BroadcastedBlockToBlock(makeTickBlock(1, genesis.LastEntryHash()))
+	empty2 := utils.BroadcastedBlockToBlock(makeTickBlock(2, empty1.LastEntryHash()))
+	seedLegacyBlock(t, provider, genesis, true)
+	seedLegacyBlock(t, provider, empty1, true)
+	seedLegacyBlock(t, provider, empty2, true)
+	putMetaSlot(t, provider, BlockMetaKeyLatestFinalized, 2)
+	putMetaSlot(t, provider, BlockMetaKeyLatestStore, 1) // latest_store < latest_finalized
+
+	stats, err := PruneEmptyBlocks(provider, PruneOptions{DryRun: false, Compact: false})
+	if err != nil {
+		t.Fatalf("PruneEmptyBlocks failed: %v", err)
+	}
+	if stats.Pruned != 2 || !stats.ClampedStoreSlot {
+		t.Fatalf("expected 2 pruned and ClampedStoreSlot=true, got %+v", stats)
+	}
+
+	storeVal, err := provider.Get([]byte(PrefixBlockMeta + BlockMetaKeyLatestStore))
+	if err != nil || len(storeVal) != 8 {
+		t.Fatalf("read latest_store failed: len=%d err=%v", len(storeVal), err)
+	}
+	if got := binary.BigEndian.Uint64(storeVal); got != 2 {
+		t.Fatalf("expected latest_store bumped to 2, got %d", got)
+	}
+}
+
+func TestPruneEmptyBlocks_RefreshesStaleLatestFinalizedHashWhenTipBlockExists(t *testing.T) {
+	provider, _, _, _, _ := newTestStores(t)
+
+	genesis := utils.BroadcastedBlockToBlock(makeTickBlock(0, [32]byte{}))
+	empty1 := utils.BroadcastedBlockToBlock(makeTickBlock(1, genesis.LastEntryHash()))
+	empty2 := utils.BroadcastedBlockToBlock(makeTickBlock(2, empty1.LastEntryHash()))
+	seedLegacyBlock(t, provider, genesis, true)
+	seedLegacyBlock(t, provider, empty1, true)
+	seedLegacyBlock(t, provider, empty2, true)
+	putMetaSlot(t, provider, BlockMetaKeyLatestFinalized, 2)
+
+	// Simulate rollback: latest_finalized_hash holds stale hash from slot 1 instead of slot 2.
+	staleHash := empty1.LastEntryHash()
+	if err := provider.Put([]byte(PrefixBlockMeta+BlockMetaKeyLatestFinalizedHash), staleHash[:]); err != nil {
+		t.Fatalf("put stale latest_finalized_hash: %v", err)
+	}
+
+	stats, err := PruneEmptyBlocks(provider, PruneOptions{DryRun: false, Compact: false})
+	if err != nil {
+		t.Fatalf("PruneEmptyBlocks failed: %v", err)
+	}
+	if !stats.SavedLatestHash || stats.Pruned != 2 {
+		t.Fatalf("expected SavedLatestHash=true and Pruned=2, got %+v", stats)
+	}
+
+	savedBytes, err := provider.Get([]byte(PrefixBlockMeta + BlockMetaKeyLatestFinalizedHash))
+	if err != nil || len(savedBytes) != 32 {
+		t.Fatalf("read latest_finalized_hash failed: len=%d err=%v", len(savedBytes), err)
+	}
+	var gotHash [32]byte
+	copy(gotHash[:], savedBytes)
+	if gotHash != empty2.LastEntryHash() {
+		t.Fatalf("expected latest_finalized_hash refreshed to slot 2 hash %x, got %x", empty2.LastEntryHash(), gotHash)
+	}
+}
+
+func TestPruneEmptyBlocks_ValidJSONButCorruptOrWrongSlotKeptAsCorrupted(t *testing.T) {
+	provider, _, _, _, _ := newTestStores(t)
+
+	genesis := utils.BroadcastedBlockToBlock(makeTickBlock(0, [32]byte{}))
+	empty4 := utils.BroadcastedBlockToBlock(makeTickBlock(4, genesis.LastEntryHash()))
+	seedLegacyBlock(t, provider, genesis, true)
+	seedLegacyBlock(t, provider, empty4, true)
+
+	// Slot 1: valid JSON empty object "{}" (Slot unmarshals to 0 != 1).
+	if err := provider.Put(slotToBlockKey(1), []byte("{}")); err != nil {
+		t.Fatalf("put slot 1: %v", err)
+	}
+	// Slot 2: valid JSON "null".
+	if err := provider.Put(slotToBlockKey(2), []byte("null")); err != nil {
+		t.Fatalf("put slot 2: %v", err)
+	}
+	// Slot 3: valid block JSON whose payload Slot (99) does not match key slot (3).
+	wrongSlotBlk := utils.BroadcastedBlockToBlock(makeTickBlock(99, genesis.LastEntryHash()))
+	wrongSlotBytes, err := jsonx.Marshal(wrongSlotBlk)
+	if err != nil {
+		t.Fatalf("marshal wrongSlotBlk: %v", err)
+	}
+	if err := provider.Put(slotToBlockKey(3), wrongSlotBytes); err != nil {
+		t.Fatalf("put slot 3: %v", err)
+	}
+
+	putMetaSlot(t, provider, BlockMetaKeyLatestFinalized, 4)
+
+	stats, err := PruneEmptyBlocks(provider, PruneOptions{DryRun: false, Compact: false})
+	if err != nil {
+		t.Fatalf("PruneEmptyBlocks failed: %v", err)
+	}
+	if stats.Pruned != 1 || stats.KeptCorrupted != 3 {
+		t.Fatalf("expected Pruned=1 (slot 4) and KeptCorrupted=3 (slots 1,2,3), got %+v", stats)
+	}
+	for _, slot := range []uint64{1, 2, 3} {
+		if exists, _ := provider.Has(slotToBlockKey(slot)); !exists {
+			t.Fatalf("corrupted/mismatched slot %d must NOT be deleted", slot)
+		}
+	}
+	if exists, _ := provider.Has(slotToBlockKey(4)); exists {
+		t.Fatalf("valid empty slot 4 should be pruned")
+	}
+}
+
+func TestPruneEmptyBlocks_ForceCompactAndContextCancellation(t *testing.T) {
+	provider, _, _, _, _ := newTestStores(t)
+
+	genesis := utils.BroadcastedBlockToBlock(makeTickBlock(0, [32]byte{}))
+	seedLegacyBlock(t, provider, genesis, true)
+	putMetaSlot(t, provider, BlockMetaKeyLatestFinalized, 0)
+
+	// ForceCompact compacts even when Pruned == 0.
+	stats, err := PruneEmptyBlocks(provider, PruneOptions{
+		DryRun:       false,
+		Compact:      true,
+		ForceCompact: true,
+	})
+	if err != nil {
+		t.Fatalf("PruneEmptyBlocks(ForceCompact) failed: %v", err)
+	}
+	if stats.Pruned != 0 || !stats.Compacted {
+		t.Fatalf("expected Pruned=0 and Compacted=true, got %+v", stats)
+	}
+
+	// Pre-canceled context stops cleanly with context.Canceled.
+	empty1 := utils.BroadcastedBlockToBlock(makeTickBlock(1, genesis.LastEntryHash()))
+	seedLegacyBlock(t, provider, empty1, true)
+	putMetaSlot(t, provider, BlockMetaKeyLatestFinalized, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = PruneEmptyBlocks(provider, PruneOptions{Context: ctx, DryRun: false})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if exists, _ := provider.Has(slotToBlockKey(1)); !exists {
+		t.Fatalf("slot 1 must not be deleted when context is canceled before iteration")
 	}
 }

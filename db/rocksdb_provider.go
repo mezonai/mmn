@@ -193,9 +193,13 @@ func (p *RocksDBProvider) IteratePrefix(prefix []byte, callback func(key, value 
 	return iter.Err()
 }
 
-// Compact runs a full compaction across the entire RocksDB key space.
+// Compact runs a full compaction across the entire RocksDB key space,
+// forcing bottommost-level compaction so tombstones from prior runs are reclaimed.
 func (p *RocksDBProvider) Compact() error {
-	p.db.CompactRange(grocksdb.Range{Start: nil, Limit: nil})
+	opts := grocksdb.NewCompactRangeOptions()
+	defer opts.Destroy()
+	opts.SetBottommostLevelCompaction(grocksdb.KForceOptimized)
+	p.db.CompactRangeOpt(grocksdb.Range{Start: nil, Limit: nil}, opts)
 	return nil
 }
 

@@ -1,11 +1,14 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mezonai/mmn/store"
@@ -28,9 +31,16 @@ var pruneEmptyBlocksCmd = &cobra.Command{
 while preserving genesis (slot 0), non-empty blocks, unfinalized blocks, and
 blk_meta:latest_finalized_hash for PoH continuity.
 
-IMPORTANT: Stop the node process before running this command.`,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		return runPruneEmptyBlocks()
+Operational notes:
+  - Stop the mmn node process before running this command.
+  - Because prefix iteration holds a database snapshot while writing delete tombstones,
+    disk usage may temporarily increase until compaction completes; ensure adequate disk
+    headroom before pruning large databases.
+  - By default (--compact=true), full compaction runs when empty blocks are pruned.
+    Pass --compact=true explicitly to force compaction even if 0 empty blocks remain
+    (for example, after a previous run with --compact=false).`,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		return runPruneEmptyBlocks(cmd)
 	},
 }
 
@@ -41,7 +51,7 @@ func init() {
 	pruneEmptyBlocksCmd.Flags().StringVar(&pruneDatabase, "database", "leveldb", "Database backend (leveldb or rocksdb)")
 	pruneEmptyBlocksCmd.Flags().BoolVar(&pruneDryRun, "dry-run", false, "Scan and report empty blocks without modifying the database")
 	pruneEmptyBlocksCmd.Flags().IntVar(&pruneBatchSize, "batch-size", store.DefaultPruneBatchSize, "Number of empty blocks to delete per database batch")
-	pruneEmptyBlocksCmd.Flags().BoolVar(&pruneCompact, "compact", true, "Run full database compaction after pruning to reclaim disk space")
+	pruneEmptyBlocksCmd.Flags().BoolVar(&pruneCompact, "compact", true, "Run full compaction after pruning (pass explicitly to force compaction even when 0 blocks are pruned)")
 }
 
 func validatePruneArgs(dataDir, database string, batchSize int) (string, store.StoreType, error) {
@@ -71,21 +81,30 @@ func validatePruneArgs(dataDir, database string, batchSize int) (string, store.S
 	// Both LevelDB and RocksDB maintain a CURRENT manifest pointer inside valid DB directories.
 	// Checking for CURRENT prevents accidentally creating a fresh empty DB on an uninitialized directory.
 	currentFile := filepath.Join(dbStoreDir, "CURRENT")
-	if _, err := os.Stat(currentFile); err != nil {
-		if os.IsNotExist(err) {
+	if _, statErr := os.Stat(currentFile); statErr != nil {
+		if os.IsNotExist(statErr) {
 			return "", "", fmt.Errorf("no existing %s database found at %s (missing CURRENT file)", backend, dbStoreDir)
 		}
-		return "", "", fmt.Errorf("failed to inspect %s: %w", currentFile, err)
+		return "", "", fmt.Errorf("failed to inspect %s: %w", currentFile, statErr)
 	}
 
 	return dbStoreDir, backend, nil
 }
 
-func runPruneEmptyBlocks() error {
+func runPruneEmptyBlocks(cmd *cobra.Command) error {
 	dbStoreDir, backend, err := validatePruneArgs(pruneDataDir, pruneDatabase, pruneBatchSize)
 	if err != nil {
 		return err
 	}
+
+	if cmd != nil {
+		cmd.SilenceUsage = true
+	}
+
+	forceCompact := cmd != nil && cmd.Flags().Changed("compact") && pruneCompact
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	sizeBefore := dirSizeBytes(dbStoreDir)
 	startedAt := time.Now()
@@ -96,16 +115,22 @@ func runPruneEmptyBlocks() error {
 		Directory: dbStoreDir,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to open database at %s: %w", dbStoreDir, err)
+		return fmt.Errorf("failed to open database at %s (ensure the mmn node process is stopped and not holding the DB lock): %w", dbStoreDir, err)
 	}
+
+	closed := false
 	defer func() {
-		_ = provider.Close()
+		if !closed {
+			_ = provider.Close()
+		}
 	}()
 
 	stats, err := store.PruneEmptyBlocks(provider, store.PruneOptions{
+		Context:          ctx,
 		DryRun:           pruneDryRun,
 		BatchSize:        pruneBatchSize,
 		Compact:          pruneCompact,
+		ForceCompact:     forceCompact,
 		ProgressInterval: store.DefaultPruneProgressInterval,
 		OnProgress: func(p store.PruneStats) {
 			fmt.Printf("  progress: scanned=%d pruned=%d kept=%d elapsed=%s\n",
@@ -117,8 +142,9 @@ func runPruneEmptyBlocks() error {
 	}
 
 	// Close DB before measuring final directory size so WAL/manifest files are flushed.
-	if err := provider.Close(); err != nil {
-		return fmt.Errorf("failed to close database after prune: %w", err)
+	closed = true
+	if closeErr := provider.Close(); closeErr != nil {
+		return fmt.Errorf("failed to close database after prune: %w", closeErr)
 	}
 	sizeAfter := dirSizeBytes(dbStoreDir)
 
